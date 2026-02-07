@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Rune Caster</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#0a0a1a;font-family:sans-serif}
+canvas{display:block;touch-action:none;width:100%;height:100%}
+#hud{position:absolute;top:0;left:0;width:100%;pointer-events:none;text-align:center;color:#fff}
+#spell{font-size:2em;margin-top:20vh;opacity:0;transition:opacity .3s;text-shadow:0 0 20px currentColor}
+#spell.show{opacity:1}
+#score{font-size:1em;margin-top:.3em;opacity:0;transition:opacity .3s;color:#aaa}
+#score.show{opacity:1}
+#hint{position:absolute;bottom:8%;left:0;width:100%;text-align:center;color:#555;font-size:.85em;pointer-events:none}
+#templates{position:absolute;bottom:2%;left:0;width:100%;display:flex;justify-content:center;gap:18px;pointer-events:none}
+.tmpl{width:48px;height:48px;border:1px solid #333;border-radius:6px;position:relative}
+.tmpl canvas{width:100%;height:100%}
+.tmpl span{position:absolute;bottom:-16px;left:0;width:100%;text-align:center;font-size:.6em;color:#666}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div id="spell"></div>
+  <div id="score"></div>
+</div>
+<div id="hint">Draw a rune to cast a spell</div>
+<div id="templates"></div>
+
+<script>
+// ── SETUP ────────────────────────────────────────────────────────────
+const C = document.getElementById('c');
+const ctx = C.getContext('2d');
+const spellEl = document.getElementById('spell');
+const scoreEl = document.getElementById('score');
+const hintEl = document.getElementById('hint');
+const tmplBox = document.getElementById('templates');
+
+let W, H;
+function resize() {
+  W = C.width = window.innerWidth;
+  H = C.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── RECOGNIZER CONFIG ────────────────────────────────────────────────
+const NUM = 32;        // resample count
+const SIZE = 250;      // scale-to square
+const THRESHOLD = 0.7; // min score to accept
+
+// ── MATH HELPERS ─────────────────────────────────────────────────────
+function dist(a, b) {
+  const dx = a[0] - b[0], dy = a[1] - b[1];
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+function centroid(pts) {
+  let sx = 0, sy = 0;
+  for (const p of pts) { sx += p[0]; sy += p[1]; }
+  return [sx / pts.length, sy / pts.length];
+}
+
+function pathLen(pts) {
+  let d = 0;
+  for (let i = 1; i < pts.length; i++) d += dist(pts[i - 1], pts[i]);
+  return d;
+}
+
+function boundingBox(pts) {
+  let mx = Infinity, my = Infinity, Mx = -Infinity, My = -Infinity;
+  for (const p of pts) {
+    if (p[0] < mx) mx = p[0]; if (p[0] > Mx) Mx = p[0];
+    if (p[1] < my) my = p[1]; if (p[1] > My) My = p[1];
+  }
+  return { x: mx, y: my, w: Mx - mx, h: My - my };
+}
+
+// ── PIPELINE: RESAMPLE ───────────────────────────────────────────────
+function resample(raw, n) {
+  const pts = raw.map(p => [...p]);
+  const interval = pathLen(pts) / (n - 1);
+  const out = [pts[0]];
+  let D = 0;
+  for (let i = 1; i < pts.length; i++) {
+    let d = dist(pts[i - 1], pts[i]);
+    if (D + d >= interval) {
+      let qx = pts[i - 1][0] + ((interval - D) / d) * (pts[i][0] - pts[i - 1][0]);
+      let qy = pts[i - 1][1] + ((interval - D) / d) * (pts[i][1] - pts[i - 1][1]);
+      const q = [qx, qy];
+      out.push(q);
+      pts.splice(i, 0, q);
+      D = 0;
+    } else {
+      D += d;
+    }
+  }
+  while (out.length < n) out.push(pts[pts.length - 1]);
+  return out.slice(0, n);
+}
+
+// ── PIPELINE: ROTATE TO ZERO ─────────────────────────────────────────
+function rotateToZero(pts) {
+  const c = centroid(pts);
+  const angle = Math.atan2(c[1] - pts[0][1], c[0] - pts[0][0]);
+  return rotateBy(pts, -angle);
+}
+
+function rotateBy(pts, angle) {
+  const c = centroid(pts);
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  return pts.map(p => {
+    const dx = p[0] - c[0], dy = p[1] - c[1];
+    return [c[0] + dx * cos - dy * sin, c[1] + dx * sin + dy * cos];
+  });
+}
+
+// ── PIPELINE: SCALE TO SQUARE ────────────────────────────────────────
+function scaleTo(pts, size) {
+  const bb = boundingBox(pts);
+  const w = bb.w || 1, h = bb.h || 1;
+  return pts.map(p => [(p[0] - bb.x) * size / w, (p[1] - bb.y) * size / h]);
+}
+
+// ── PIPELINE: TRANSLATE TO ORIGIN ────────────────────────────────────
+function translateTo(pts, target) {
+  const c = centroid(pts);
+  return pts.map(p => [p[0] - c[0] + target[0], p[1] - c[1] + target[1]]);
+}
+
+// ── PROTRACTOR: VECTORIZE + COSINE DISTANCE ──────────────────────────
+function vectorize(pts) {
+  const v = [];
+  let sum = 0;
+  for (const p of pts) { v.push(p[0], p[1]); sum += p[0] * p[0] + p[1] * p[1]; }
+  const mag = Math.sqrt(sum);
+  return v.map(x => x / mag);
+}
+
+function optCosDistance(v1, v2) {
+  let a = 0, b = 0;
+  for (let i = 0; i < v1.length; i += 2) {
+    a += v1[i] * v2[i] + v1[i + 1] * v2[i + 1];
+    b += v1[i] * v2[i + 1] - v1[i + 1] * v2[i];
+  }
+  const angle = Math.atan2(b, a);
+  return Math.acos(a * Math.cos(angle) + b * Math.sin(angle));
+}
+
+// ── FULL NORMALIZE ───────────────────────────────────────────────────
+function normalize(raw) {
+  let pts = resample(raw, NUM);
+  pts = rotateToZero(pts);
+  pts = scaleTo(pts, SIZE);
+  pts = translateTo(pts, [0, 0]);
+  return pts;
+}
+
+// ── RECOGNIZE ────────────────────────────────────────────────────────
+function recognize(raw) {
+  if (raw.length < 5) return null;
+  const pts = normalize(raw);
+  const v = vectorize(pts);
+  let best = null, bestScore = 0;
+  for (const t of templates) {
+    const d = optCosDistance(v, t.vec);
+    const score = 1 / (1 + d);
+    if (score > bestScore) { bestScore = score; best = t; }
+  }
+  if (!best || bestScore < THRESHOLD) return { name: 'Unknown', score: bestScore, color: '#888' };
+  return { name: best.name, score: bestScore, color: best.color };
+}
+
+// ── SPELL TEMPLATES ──────────────────────────────────────────────────
+// Each defined as a small set of key points; the normalizer will
+// resample them to NUM equidistant points automatically.
+
+function trianglePoints() {
+  // equilateral triangle drawn clockwise from top
+  return [[100, 0], [200, 173], [0, 173], [100, 0]];
+}
+
+function zigzagPoints() {
+  // top-left → middle right → middle left → bottom-right
+  return [[60, 0], [140, 100], [40, 100], [120, 200]];
+}
+
+function vShapePoints() {
+  return [[0, 0], [100, 200], [200, 0]];
+}
+
+function circlePoints(n) {
+  const pts = [];
+  for (let i = 0; i <= n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    pts.push([Math.cos(a) * 100 + 100, Math.sin(a) * 100 + 100]);
+  }
+  return pts;
+}
+
+function mirror(pts) {
+  const bb = boundingBox(pts);
+  const cx = bb.x + bb.w / 2;
+  return pts.map(p => [2 * cx - p[0], p[1]]);
+}
+
+const spellDefs = [
+  { name: '🔥 Fireball',  color: '#ff7043', raw: trianglePoints() },
+  { name: '⚡ Lightning', color: '#ffee58', raw: zigzagPoints() },
+  { name: '❄️ Frost',      color: '#80deea', raw: vShapePoints() },
+  { name: '🌀 Vortex',    color: '#ab47bc', raw: circlePoints(24) },
+];
+
+const templates = [];
+for (const s of spellDefs) {
+  const pts = normalize(s.raw);
+  templates.push({ name: s.name, color: s.color, vec: vectorize(pts), normPts: pts, raw: s.raw });
+  // Add horizontally mirrored version
+  const mPts = normalize(mirror(s.raw));
+  templates.push({ name: s.name, color: s.color, vec: vectorize(mPts), normPts: mPts, raw: s.raw });
+}
+
+// ── DRAW TEMPLATE PREVIEWS ───────────────────────────────────────────
+function drawTemplatePreviews() {
+  tmplBox.innerHTML = '';
+  for (const t of spellDefs) {
+    const div = document.createElement('div');
+    div.className = 'tmpl';
+    const tc = document.createElement('canvas');
+    tc.width = 48; tc.height = 48;
+    const tctx = tc.getContext('2d');
+    // Normalize raw points to fit in 48x48 with padding
+    const bb = boundingBox(t.raw);
+    const pad = 6;
+    const sz = 48 - pad * 2;
+    const scale = Math.min(sz / (bb.w || 1), sz / (bb.h || 1));
+    tctx.strokeStyle = t.color;
+    tctx.lineWidth = 1.5;
+    tctx.lineCap = 'round';
+    tctx.lineJoin = 'round';
+    tctx.beginPath();
+    for (let i = 0; i < t.raw.length; i++) {
+      const x = (t.raw[i][0] - bb.x) * scale + pad + (sz - bb.w * scale) / 2;
+      const y = (t.raw[i][1] - bb.y) * scale + pad + (sz - bb.h * scale) / 2;
+      i === 0 ? tctx.moveTo(x, y) : tctx.lineTo(x, y);
+    }
+    tctx.stroke();
+    const span = document.createElement('span');
+    span.textContent = t.name.replace(/^. /, '');
+    div.appendChild(tc);
+    div.appendChild(span);
+    tmplBox.appendChild(div);
+  }
+}
+drawTemplatePreviews();
+
+// ── STROKE CAPTURE ───────────────────────────────────────────────────
+let drawing = false;
+let stroke = [];
+let fadeTimer = null;
+let trailPoints = []; // for glow trail
+
+C.addEventListener('pointerdown', e => {
+  if (!e.isPrimary) return;
+  C.setPointerCapture(e.pointerId);
+  drawing = true;
+  stroke = [[e.clientX, e.clientY]];
+  trailPoints = [{ x: e.clientX, y: e.clientY, t: Date.now() }];
+  // Hide previous result
+  spellEl.classList.remove('show');
+  scoreEl.classList.remove('show');
+  hintEl.style.opacity = '0';
+  clearTimeout(fadeTimer);
+});
+
+C.addEventListener('pointermove', e => {
+  if (!drawing) return;
+  const x = e.clientX, y = e.clientY;
+  stroke.push([x, y]);
+  trailPoints.push({ x, y, t: Date.now() });
+  drawStroke();
+});
+
+C.addEventListener('pointerup', e => {
+  if (!drawing) return;
+  drawing = false;
+  C.releasePointerCapture(e.pointerId);
+
+  // Recognize
+  const result = recognize(stroke);
+  showResult(result);
+
+  // Fade stroke
+  fadeStroke();
+});
+
+C.addEventListener('pointercancel', e => {
+  drawing = false;
+  stroke = [];
+  clearCanvas();
+});
+
+// ── RENDERING ────────────────────────────────────────────────────────
+function clearCanvas() {
+  ctx.clearRect(0, 0, W, H);
+}
+
+function drawStroke() {
+  clearCanvas();
+  if (stroke.length < 2) return;
+
+  // Draw glow layers (outer to inner)
+  const now = Date.now();
+  for (let layer = 2; layer >= 0; layer--) {
+    ctx.beginPath();
+    ctx.strokeStyle = layer === 0
+      ? 'rgba(200,220,255,0.95)'
+      : layer === 1
+        ? 'rgba(100,160,255,0.4)'
+        : 'rgba(60,120,255,0.15)';
+    ctx.lineWidth = layer === 0 ? 3 : layer === 1 ? 8 : 16;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (let i = 0; i < stroke.length; i++) {
+      i === 0 ? ctx.moveTo(stroke[i][0], stroke[i][1]) : ctx.lineTo(stroke[i][0], stroke[i][1]);
+    }
+    ctx.stroke();
+  }
+
+  // Particles along the trail
+  for (let i = 0; i < trailPoints.length; i++) {
+    const age = (now - trailPoints[i].t) / 1000;
+    if (age > 1.5) continue;
+    const alpha = Math.max(0, 1 - age / 1.5) * 0.6;
+    const r = Math.random() * 3 + 1;
+    ctx.beginPath();
+    ctx.fillStyle = `rgba(150,200,255,${alpha})`;
+    ctx.arc(
+      trailPoints[i].x + (Math.random() - 0.5) * 10,
+      trailPoints[i].y + (Math.random() - 0.5) * 10,
+      r, 0, Math.PI * 2
+    );
+    ctx.fill();
+  }
+}
+
+function fadeStroke() {
+  let opacity = 1;
+  const fade = () => {
+    opacity -= 0.05;
+    if (opacity <= 0) { clearCanvas(); return; }
+    clearCanvas();
+    ctx.globalAlpha = opacity;
+    if (stroke.length >= 2) {
+      ctx.beginPath();
+      ctx.strokeStyle = 'rgba(100,160,255,0.6)';
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (let i = 0; i < stroke.length; i++) {
+        i === 0 ? ctx.moveTo(stroke[i][0], stroke[i][1]) : ctx.lineTo(stroke[i][0], stroke[i][1]);
+      }
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    requestAnimationFrame(fade);
+  };
+  requestAnimationFrame(fade);
+}
+
+// ── SHOW RESULT ──────────────────────────────────────────────────────
+function showResult(result) {
+  if (!result) {
+    spellEl.textContent = '???';
+    spellEl.style.color = '#888';
+    scoreEl.textContent = '';
+  } else {
+    spellEl.textContent = result.name;
+    spellEl.style.color = result.color;
+    scoreEl.textContent = `confidence: ${(result.score * 100).toFixed(1)}%`;
+  }
+  spellEl.classList.add('show');
+  scoreEl.classList.add('show');
+
+  fadeTimer = setTimeout(() => {
+    spellEl.classList.remove('show');
+    scoreEl.classList.remove('show');
+    hintEl.style.opacity = '1';
+  }, 2000);
+}
+</script>
+</body>
+</html>
